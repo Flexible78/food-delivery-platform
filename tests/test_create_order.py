@@ -19,9 +19,25 @@ from unittest.mock import MagicMock
 _mock_boto3 = MagicMock()
 _mock_sfn_client = MagicMock()
 _mock_boto3.client.return_value = _mock_sfn_client
+_original_boto3 = sys.modules.get("boto3")
 sys.modules["boto3"] = _mock_boto3
 
 import pytest
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _restore_boto3_module():
+    """Restore the real boto3 module once this module's tests are done.
+
+    The module-level mock must stay in sys.modules while the handler is
+    imported, but leaving it there permanently breaks later tests that
+    patch ``boto3.client`` (e.g. test_secrets.py).
+    """
+    yield
+    if _original_boto3 is not None:
+        sys.modules["boto3"] = _original_boto3
+    else:
+        sys.modules.pop("boto3", None)
 
 from src.lambdas.create_order.handler import (
     STATE_MACHINE_ARN_ENV,

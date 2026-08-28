@@ -1,5 +1,7 @@
 # Food Delivery Platform
 
+> 🌐 **English** · [Русский](README.ru.md)
+
 A distributed food ordering and delivery platform built as a multi-service system on AWS.
 
 This repository is the **portfolio entry point**: the platform overview, the complete
