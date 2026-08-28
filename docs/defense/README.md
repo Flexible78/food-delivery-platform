@@ -14,6 +14,7 @@ language is Hebrew; speaker scripts are provided in Russian, Hebrew and English.
 | [03-slides-EN.md](03-slides-EN.md) | Slide deck and speaker script — **English** |
 | [06-glossary-HE.md](06-glossary-HE.md) | Hebrew glossary of the key terms used in the deck |
 | [07-QA-prep.md](07-QA-prep.md) | Likely questions and prepared answers |
+| [08-SKILLS-DEFENSE.md](08-SKILLS-DEFENSE.md) | DevOps/Infrastructure skills defense — skill map, talking points, honest gaps, questions to ask |
 | [diagrams/](diagrams/) | Mermaid source of the presentation diagrams (architecture, flows, security, CI/CD) |
 
 ## How to prepare
@@ -23,6 +24,9 @@ language is Hebrew; speaker scripts are provided in Russian, Hebrew and English.
 3. Practice the flows from [FLOW-EXPLAINED.md](../FLOW-EXPLAINED.md) — the interviewer
    will likely ask about idempotency, secrets handling and failure scenarios.
 4. Review [07-QA-prep.md](07-QA-prep.md) for the most probable questions.
-5. The `diagrams/*.mmd` files render on GitHub and in Mermaid-compatible tools (e.g.
+5. Review [08-SKILLS-DEFENSE.md](08-SKILLS-DEFENSE.md) for the DevOps/Infrastructure
+   skill map — proof points from this repository, prepared answers, honest gaps and
+   questions to ask the interviewer.
+6. The `diagrams/*.mmd` files render on GitHub and in Mermaid-compatible tools (e.g.
    mermaid.live) — useful if you want to draw them on a whiteboard from memory.
 
