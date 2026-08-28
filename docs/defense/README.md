@@ -1,8 +1,8 @@
 # Interview / Defense Materials
 
-Материалы для защиты проекта на собеседовании. Презентация рассчитана на **15 минут**,
-роль докладчика — Infrastructure / DevOps / Cloud Engineer. Язык слайдов — иврит
-(скрипты продублированы на русском и английском).
+Materials for defending the project at an interview. The presentation is designed for
+**15 minutes**, presenter role — Infrastructure / DevOps / Cloud Engineer. The slide
+language is Hebrew; speaker scripts are provided in Russian, Hebrew and English.
 
 ## Files
 
@@ -26,8 +26,3 @@
 5. The `diagrams/*.mmd` files render on GitHub and in Mermaid-compatible tools (e.g.
    mermaid.live) — useful if you want to draw them on a whiteboard from memory.
 
----
-
-Materials for defending the project at an interview. The presentation is designed for
-**15 minutes**, presenter role — Infrastructure / DevOps / Cloud Engineer. Slides are in
-Hebrew; speaker scripts are provided in Russian, Hebrew and English.
