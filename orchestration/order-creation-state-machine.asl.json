@@ -1,0 +1,63 @@
+{
+  "Comment": "Order Creation State Machine — validate cart, resolve address, create order, process payment",
+  "StartAt": "ValidateCart",
+  "States": {
+    "ValidateCart": {
+      "Type": "Task",
+      "Resource": "arn:aws:lambda:...:function:validate_order",
+      "Next": "CartValidChoice"
+    },
+    "CartValidChoice": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.valid",
+          "BooleanEquals": true,
+          "Next": "ResolveAddress"
+        }
+      ],
+      "Default": "CartInvalidFail"
+    },
+    "ResolveAddress": {
+      "Type": "Task",
+      "Resource": "arn:aws:lambda:...:function:resolve_delivery_address",
+      "Comment": "FDS-25: create new address or verify existing one; output merged via ResultPath into $.delivery_address",
+      "ResultPath": "$.delivery_address",
+      "Next": "CreateOrderStep"
+    },
+    "CreateOrderStep": {
+      "Type": "Task",
+      "Resource": "arn:aws:lambda:...:function:create_order_step",
+      "Comment": "FDS-24: snapshot items, compute totals, persist order with PENDING_PAYMENT",
+      "Next": "CreatePaymentSession"
+    },
+    "CreatePaymentSession": {
+      "Type": "Task",
+      "Resource": "arn:aws:lambda:...:function:create_payment_session",
+      "Comment": "FDS-27: create PayPal checkout order; input mapped from CreateOrderStep — amount maps from subtotal (delivery_fee=0 so total==subtotal today; switch to payable total once delivery_fee exists)",
+      "Parameters": {
+        "order_id.$": "$.order_id",
+        "amount.$": "$.subtotal",
+        "currency.$": "$.currency"
+      },
+      "ResultPath": "$.payment",
+      "End": true,
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "Next": "PaymentSessionFailed"
+        }
+      ]
+    },
+    "PaymentSessionFailed": {
+      "Type": "Fail",
+      "Error": "PAYMENT_SESSION_FAILED",
+      "Cause": "CreatePaymentSession step failed — check CloudWatch logs"
+    },
+    "CartInvalidFail": {
+      "Type": "Fail",
+      "Error": "CART_VALIDATION_FAILED",
+      "Cause": "Menu Service rejected the cart"
+    }
+  }
+}

@@ -1,0 +1,395 @@
+name: Deploy Step Functions
+
+on:
+  push:
+    branches: [main, deploy]
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+
+    permissions:
+      id-token: write
+      contents: read
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Validate ASL
+        run: |
+          set -euo pipefail
+          python -c "import json; json.load(open('orchestration/order-creation-state-machine.asl.json'))"
+          python -c "import json; json.load(open('orchestration/payment-confirmation-state-machine.asl.json'))"
+          echo "Both ASLs are valid JSON"
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ secrets.AWS_REGION }}
+
+      - name: Package Lambdas
+        run: |
+          set -euo pipefail
+          python scripts/package_lambdas.py
+
+      - name: Publish Lambda Layer
+        id: layer
+        run: |
+          set -euo pipefail
+          LAYER_ARN=$(aws lambda publish-layer-version \
+            --layer-name order-service-deps \
+            --description "Shared runtime deps (pydantic, sqlalchemy, psycopg, httpx)" \
+            --zip-file fileb://build/layer.zip \
+            --compatible-runtimes python3.12 \
+            --compatible-architectures x86_64 \
+            --query 'LayerVersionArn' --output text --no-cli-pager)
+          echo "Published layer: ${LAYER_ARN}"
+          echo "layer_arn=${LAYER_ARN}" >> "${GITHUB_OUTPUT}"
+
+      - name: Deploy Lambdas
+        id: deploy-lambdas
+        run: |
+          set -euo pipefail
+
+          DEPLOYABLE=("validate_order" "resolve_delivery_address" "create_order_step" "create_payment_session" "paypal_webhook" "verify_payment" "mark_payment_result" "publish_order_event" "get_customer_orders" "get_order_by_id" "create_order")
+          ROLE_ARN="${{ secrets.LAMBDA_EXECUTION_ROLE_ARN }}"
+          LAYER_ARN="${{ steps.layer.outputs.layer_arn }}"
+
+          # Init summary file for created-vs-updated tracking
+          SUMMARY_FILE="deploy-summary.txt"
+
+          for func in "${DEPLOYABLE[@]}"; do
+            echo "::group::Deploying ${func}"
+
+            ZIP_FILE="build/${func}.zip"
+
+            if aws lambda get-function --function-name "${func}" --no-cli-pager &>/dev/null; then
+              echo "  Updating existing function: ${func}"
+              aws lambda update-function-code \
+                --function-name "${func}" \
+                --zip-file "fileb://${ZIP_FILE}" \
+                --no-cli-pager
+              aws lambda wait function-updated-v2 --function-name "${func}" --no-cli-pager
+              ACTION="updated"
+            else
+              echo "  Creating new function: ${func}"
+              aws lambda create-function \
+                --function-name "${func}" \
+                --runtime python3.12 \
+                --timeout 30 \
+                --memory-size 256 \
+                --role "${ROLE_ARN}" \
+                --handler "src.lambdas.${func}.handler.handler" \
+                --zip-file "fileb://${ZIP_FILE}" \
+                --no-cli-pager
+              aws lambda wait function-active-v2 --function-name "${func}" --no-cli-pager
+              ACTION="created"
+            fi
+
+            # Merge SERVICE_SECRET_ARN into existing env vars.
+            # get-function-configuration returns "null" when there are no env vars;
+            # coerce that to {} before merging.
+            EXISTING_VARS=$(aws lambda get-function-configuration \
+              --function-name "${func}" \
+              --query 'Environment.Variables' \
+              --output json \
+              --no-cli-pager 2>/dev/null || echo "{}")
+            MERGED_VARS=$(echo "${EXISTING_VARS}" | jq -c \
+              --arg arn "${{ secrets.SERVICE_SECRET_ARN }}" \
+              '(. // {}) + {SERVICE_SECRET_ARN: $arn}')
+
+            # Per-function extra env vars (merged on top, never overwrites SERVICE_SECRET_ARN).
+            EXTRA_VARS="{}"
+            if [ "${func}" = "publish_order_event" ]; then
+              EXTRA_VARS='{"EVENT_BUS_NAME": "food-delivery-orders"}'
+            elif [ "${func}" = "paypal_webhook" ]; then
+              EXTRA_VARS=$(echo '{}' | jq -c \
+                --arg sm_arn "${{ secrets.PAYMENT_CONFIRMATION_SM_ARN }}" \
+                '. + {PAYMENT_CONFIRMATION_SM_ARN: $sm_arn}')
+            fi
+            MERGED_VARS=$(echo "${MERGED_VARS}" | jq -c --argjson extra "${EXTRA_VARS}" '. + $extra')
+
+            aws lambda update-function-configuration \
+              --function-name "${func}" \
+              --environment "{\"Variables\": ${MERGED_VARS}}" \
+              --layers "${LAYER_ARN}" \
+              --no-cli-pager
+
+            echo "${func}: ${ACTION}" >> "${SUMMARY_FILE}"
+            echo "::endgroup::"
+          done
+
+          echo "summary_file=${SUMMARY_FILE}" >> "${GITHUB_OUTPUT}"
+
+      # TODO: temporary without autentication — routes are wired with no authorizer,
+      # anyone with the base URL can read any customer's orders. Add auth before wider rollout.
+      - name: Setup HTTP API Gateway
+        id: apigw
+        run: |
+          set -euo pipefail
+          API_NAME="order-service-http-api"
+          REGION="${{ secrets.AWS_REGION }}"
+          ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text --no-cli-pager)
+
+          API_ID=$(aws apigatewayv2 get-apis \
+            --query "Items[?Name=='${API_NAME}'].ApiId" --output text --no-cli-pager)
+          if [ -z "$API_ID" ] || [ "$API_ID" = "None" ]; then
+            API_ID=$(aws apigatewayv2 create-api --name "$API_NAME" --protocol-type HTTP \
+              --query ApiId --output text --no-cli-pager)
+            echo "Created API ${API_ID}"
+          else
+            echo "Reusing API ${API_ID}"
+          fi
+
+          if ! aws apigatewayv2 get-stage --api-id "$API_ID" --stage-name '$default' --no-cli-pager &>/dev/null; then
+            aws apigatewayv2 create-stage --api-id "$API_ID" --stage-name '$default' --auto-deploy --no-cli-pager
+          fi
+
+          # CORS is set on the API itself (HTTP API handles preflight OPTIONS
+          # automatically for every route once this is applied), not per-route.
+          # Re-applied on every deploy so new methods (POST/PATCH/...) are
+          # never missing from AllowMethods again.
+          ALLOWED_ORIGINS="${{ secrets.CORS_ALLOWED_ORIGINS }}"
+          if [ -z "$ALLOWED_ORIGINS" ]; then
+            ALLOWED_ORIGINS="http://localhost:3000,http://localhost:3002"
+          fi
+          ORIGINS_JSON=$(python3 -c "import json,sys; print(json.dumps(sys.argv[1].split(',')))" "$ALLOWED_ORIGINS")
+          CORS_JSON=$(jq -n --argjson origins "$ORIGINS_JSON" \
+            '{AllowOrigins: $origins, AllowMethods: ["GET","POST","PATCH","DELETE","OPTIONS"], AllowHeaders: ["authorization","content-type"], MaxAge: 300}')
+          aws apigatewayv2 update-api --api-id "$API_ID" \
+            --cors-configuration "$CORS_JSON" \
+            --no-cli-pager
+
+          wire_route() {
+            local METHOD="$1" ROUTE_PATH="$2" FUNC="$3"
+            local ROUTE_KEY="${METHOD} ${ROUTE_PATH}"
+            local FUNC_ARN INT_ID EXISTS
+            FUNC_ARN=$(aws lambda get-function --function-name "$FUNC" \
+              --query 'Configuration.FunctionArn' --output text --no-cli-pager)
+
+            INT_ID=$(aws apigatewayv2 get-integrations --api-id "$API_ID" \
+              --query "Items[?IntegrationUri=='${FUNC_ARN}'].IntegrationId" --output text --no-cli-pager)
+            if [ -z "$INT_ID" ] || [ "$INT_ID" = "None" ]; then
+              INT_ID=$(aws apigatewayv2 create-integration --api-id "$API_ID" \
+                --integration-type AWS_PROXY --integration-uri "$FUNC_ARN" \
+                --payload-format-version 2.0 --query IntegrationId --output text --no-cli-pager)
+            fi
+
+            EXISTS=$(aws apigatewayv2 get-routes --api-id "$API_ID" \
+              --query "Items[?RouteKey=='${ROUTE_KEY}'].RouteId" --output text --no-cli-pager)
+            if [ -z "$EXISTS" ] || [ "$EXISTS" = "None" ]; then
+              aws apigatewayv2 create-route --api-id "$API_ID" \
+                --route-key "$ROUTE_KEY" --target "integrations/${INT_ID}" --no-cli-pager
+            fi
+
+            aws lambda add-permission --function-name "$FUNC" \
+              --statement-id "apigw-${FUNC}" --action lambda:InvokeFunction \
+              --principal apigateway.amazonaws.com \
+              --source-arn "arn:aws:execute-api:${REGION}:${ACCOUNT_ID}:${API_ID}/*/*" \
+              --no-cli-pager 2>/dev/null || echo "invoke permission already exists for ${FUNC}"
+          }
+
+          wire_route GET "/api/v1/orders" get_customer_orders
+          wire_route GET "/api/v1/orders/{orderId}" get_order_by_id
+          wire_route POST "/api/v1/orders" create_order
+
+          API_URL="https://${API_ID}.execute-api.${REGION}.amazonaws.com"
+          echo "api_url=${API_URL}" >> "${GITHUB_OUTPUT}"
+          echo "## 🌐 API Gateway" >> "${GITHUB_STEP_SUMMARY}"
+          echo "Base URL: ${API_URL}" >> "${GITHUB_STEP_SUMMARY}"
+          echo "- GET ${API_URL}/api/v1/orders?customerId=..." >> "${GITHUB_STEP_SUMMARY}"
+          echo "- GET ${API_URL}/api/v1/orders/{orderId}" >> "${GITHUB_STEP_SUMMARY}"
+          echo "- POST ${API_URL}/api/v1/orders" >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Render ASL and deploy State Machine
+        id: deploy-sm
+        run: |
+          set -euo pipefail
+
+          # Resolve actual Lambda ARNs from deployed functions
+          VALIDATE_ARN=$(aws lambda get-function --function-name validate_order \
+            --query 'Configuration.FunctionArn' --output text --no-cli-pager)
+          RESOLVE_ARN=$(aws lambda get-function --function-name resolve_delivery_address \
+            --query 'Configuration.FunctionArn' --output text --no-cli-pager)
+          CREATE_ARN=$(aws lambda get-function --function-name create_order_step \
+            --query 'Configuration.FunctionArn' --output text --no-cli-pager)
+          PAYMENT_SESSION_ARN=$(aws lambda get-function --function-name create_payment_session \
+            --query 'Configuration.FunctionArn' --output text --no-cli-pager)
+
+          echo "Resolved Lambda ARNs:"
+          echo "  validate_order:             ${VALIDATE_ARN}"
+          echo "  resolve_delivery_address:   ${RESOLVE_ARN}"
+          echo "  create_order_step:          ${CREATE_ARN}"
+          echo "  create_payment_session:     ${PAYMENT_SESSION_ARN}"
+
+          # Substitute placeholder ARNs with real ARNs via jq walk
+          jq --arg validate_arn "${VALIDATE_ARN}" \
+             --arg resolve_arn "${RESOLVE_ARN}" \
+             --arg create_arn "${CREATE_ARN}" \
+             --arg payment_session_arn "${PAYMENT_SESSION_ARN}" \
+             'walk(
+               if type == "string" and contains("function:validate_order") then $validate_arn
+               elif type == "string" and contains("function:resolve_delivery_address") then $resolve_arn
+               elif type == "string" and contains("function:create_payment_session") then $payment_session_arn
+               elif type == "string" and contains("function:create_order_step") then $create_arn
+               else . end
+             )' \
+             orchestration/order-creation-state-machine.asl.json > rendered.asl.json
+
+          echo "Rendered ASL written to rendered.asl.json"
+
+          SM_NAME="${{ secrets.AWS_STEP_FUNCTIONS_STATE_MACHINE_NAME }}"
+
+          # Look up existing state machine by name
+          SM_ARN=$(aws stepfunctions list-state-machines \
+            --query "stateMachines[?name=='${SM_NAME}'].stateMachineArn" \
+            --output text --no-cli-pager)
+
+          if [ -n "${SM_ARN}" ] && [ "${SM_ARN}" != "None" ]; then
+            echo "Updating existing state machine: ${SM_NAME} (${SM_ARN})"
+            aws stepfunctions update-state-machine \
+              --state-machine-arn "${SM_ARN}" \
+              --definition "$(cat rendered.asl.json)" \
+              --role-arn "${{ secrets.AWS_STEP_FUNCTIONS_ROLE_ARN }}" \
+              --no-cli-pager
+            SM_ACTION="updated"
+          else
+            echo "Creating new state machine: ${SM_NAME}"
+            aws stepfunctions create-state-machine \
+              --name "${SM_NAME}" \
+              --definition "$(cat rendered.asl.json)" \
+              --role-arn "${{ secrets.AWS_STEP_FUNCTIONS_ROLE_ARN }}" \
+              --no-cli-pager
+            SM_ACTION="created"
+          fi
+
+          echo "sm_action=${SM_ACTION}" >> "${GITHUB_OUTPUT}"
+
+      - name: Pass ORDER_CREATION_SM_ARN to create_order
+        id: set-create-order-sm-arn
+        run: |
+          set -euo pipefail
+
+          SM_NAME="${{ secrets.AWS_STEP_FUNCTIONS_STATE_MACHINE_NAME }}"
+          SM_ARN=$(aws stepfunctions list-state-machines \
+            --query "stateMachines[?name=='${SM_NAME}'].stateMachineArn" \
+            --output text --no-cli-pager)
+
+          if [ -z "${SM_ARN}" ] || [ "${SM_ARN}" = "None" ]; then
+            echo "::warning::State machine ${SM_NAME} not found; skipping env update on create_order"
+            exit 0
+          fi
+
+          echo "Setting ORDER_CREATION_SM_ARN=${SM_ARN} on create_order"
+
+          EXISTING_VARS=$(aws lambda get-function-configuration \
+            --function-name create_order \
+            --query 'Environment.Variables' \
+            --output json \
+            --no-cli-pager 2>/dev/null || echo "{}")
+
+          MERGED_VARS=$(echo "${EXISTING_VARS}" | jq -c \
+            --arg sm_arn "${SM_ARN}" \
+            '(. // {}) + {ORDER_CREATION_SM_ARN: $sm_arn}')
+
+          aws lambda update-function-configuration \
+            --function-name create_order \
+            --environment "{\"Variables\": ${MERGED_VARS}}" \
+            --no-cli-pager
+
+      - name: Render + deploy Payment Confirmation SM
+        id: deploy-payment-sm
+        run: |
+          set -euo pipefail
+
+          # Resolve actual Lambda ARNs from deployed functions
+          VERIFY_PAYMENT_ARN=$(aws lambda get-function --function-name verify_payment \
+            --query 'Configuration.FunctionArn' --output text --no-cli-pager)
+          MARK_PAYMENT_ARN=$(aws lambda get-function --function-name mark_payment_result \
+            --query 'Configuration.FunctionArn' --output text --no-cli-pager)
+          PUBLISH_ORDER_ARN=$(aws lambda get-function --function-name publish_order_event \
+            --query 'Configuration.FunctionArn' --output text --no-cli-pager)
+
+          echo "Resolved Lambda ARNs:"
+          echo "  verify_payment:       ${VERIFY_PAYMENT_ARN}"
+          echo "  mark_payment_result:  ${MARK_PAYMENT_ARN}"
+          echo "  publish_order_event:  ${PUBLISH_ORDER_ARN}"
+
+          # Substitute placeholder ARNs with real ARNs via jq walk
+          jq --arg verify_arn "${VERIFY_PAYMENT_ARN}" \
+             --arg mark_arn "${MARK_PAYMENT_ARN}" \
+             --arg publish_arn "${PUBLISH_ORDER_ARN}" \
+             'walk(
+               if type == "string" and contains("function:verify_payment") then $verify_arn
+               elif type == "string" and contains("function:mark_payment_result") then $mark_arn
+               elif type == "string" and contains("function:publish_order_event") then $publish_arn
+               else . end
+             )' \
+             orchestration/payment-confirmation-state-machine.asl.json > rendered-payment.asl.json
+
+          echo "Rendered payment ASL written to rendered-payment.asl.json"
+
+          SM_NAME="${{ secrets.AWS_PAYMENT_SM_NAME }}"
+
+          # Look up existing state machine by name
+          SM_ARN=$(aws stepfunctions list-state-machines \
+            --query "stateMachines[?name=='${SM_NAME}'].stateMachineArn" \
+            --output text --no-cli-pager)
+
+          if [ -n "${SM_ARN}" ] && [ "${SM_ARN}" != "None" ]; then
+            echo "Updating existing state machine: ${SM_NAME} (${SM_ARN})"
+            aws stepfunctions update-state-machine \
+              --state-machine-arn "${SM_ARN}" \
+              --definition "$(cat rendered-payment.asl.json)" \
+              --role-arn "${{ secrets.AWS_STEP_FUNCTIONS_ROLE_ARN }}" \
+              --no-cli-pager
+            PAYMENT_SM_ACTION="updated"
+          else
+            echo "Creating new state machine: ${SM_NAME}"
+            aws stepfunctions create-state-machine \
+              --name "${SM_NAME}" \
+              --definition "$(cat rendered-payment.asl.json)" \
+              --role-arn "${{ secrets.AWS_STEP_FUNCTIONS_ROLE_ARN }}" \
+              --no-cli-pager
+            PAYMENT_SM_ACTION="created"
+          fi
+
+          echo "payment_sm_action=${PAYMENT_SM_ACTION}" >> "${GITHUB_OUTPUT}"
+          echo "payment_sm_name=${SM_NAME}" >> "${GITHUB_OUTPUT}"
+
+      - name: Deployment Summary
+        if: always()
+        run: |
+          set -euo pipefail
+
+          SM_NAME="${{ secrets.AWS_STEP_FUNCTIONS_STATE_MACHINE_NAME }}"
+          PAYMENT_SM_NAME="${{ secrets.AWS_PAYMENT_SM_NAME }}"
+          REGION="${{ secrets.AWS_REGION }}"
+          SUMMARY_FILE="${{ steps.deploy-lambdas.outputs.summary_file }}"
+          SM_ACTION="${{ steps.deploy-sm.outputs.sm_action }}"
+          PAYMENT_SM_ACTION="${{ steps.deploy-payment-sm.outputs.payment_sm_action }}"
+
+          {
+            echo "## 🚀 Step Functions Deployment Summary"
+            echo ""
+            echo "| Resource | Action |"
+            echo "|----------|--------|"
+            echo "| State Machine \`${SM_NAME}\` | ${SM_ACTION:-deployed} |"
+            echo "| Payment SM \`${PAYMENT_SM_NAME}\` | ${PAYMENT_SM_ACTION:-deployed} |"
+            echo "| Region | \`${REGION}\` |"
+            if [ -f "${SUMMARY_FILE:-}" ]; then
+              while IFS=: read -r name action; do
+                echo "| Lambda \`${name}\` | ${action} |"
+              done < "${SUMMARY_FILE}"
+            else
+              echo "| Lambda \`validate_order\` | deployed |"
+              echo "| Lambda \`resolve_delivery_address\` | deployed |"
+              echo "| Lambda \`create_order_step\` | deployed |"
+            fi
+          } >> "${GITHUB_STEP_SUMMARY}"

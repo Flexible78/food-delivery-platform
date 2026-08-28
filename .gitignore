@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+.env
+.venv/
+.vscode/
+# Local AI-agent handoffs and briefs (Codebuff/DeepSeek/etc.): never committed
+.ruff_cache/
+build/
+.local/handoff-*.md
+.local/brief-*.md
+repomix-output.xml
