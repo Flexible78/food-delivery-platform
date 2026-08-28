@@ -1,8 +1,8 @@
 name: Deploy Step Functions
 
 on:
-  push:
-    branches: [main, deploy]
+  # Manual only: the AWS environment was decommissioned after the MVP demo
+  # (see README). Triggered explicitly when the platform is being recreated.
   workflow_dispatch:
 
 jobs:

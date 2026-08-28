@@ -1,5 +1,7 @@
 # Food Delivery Platform
 
+[![Python CI](https://github.com/Flexible78/food-delivery-platform/actions/workflows/python-ci.yml/badge.svg)](https://github.com/Flexible78/food-delivery-platform/actions/workflows/python-ci.yml)
+
 Распределённая платформа заказа и доставки еды, построенная как мультисервисная система на AWS.
 
 Этот репозиторий — **точка входа в портфолио**: обзор платформы, полная техническая
